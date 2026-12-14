@@ -113,6 +113,17 @@
 	"tooltip-format": "Next",
 },
 
+"custom/netlink": {
+	"exec": "$HOME/.config/hypr/scripts/NetLinkBar.py watch",
+	"return-type": "json",
+	"format": "{}",
+	"restart-interval": 5,
+	"tooltip": true,
+	"on-click": "$HOME/.config/hypr/scripts/NetworkCenter.py",
+	"on-click-middle": "$HOME/.config/hypr/scripts/NetworkCenter.py --hotspot",
+	"on-click-right": "$HOME/.config/hypr/scripts/WaybarScripts.sh --nmtui",
+},
+
 "custom/display-center": {
 	"format": "󰍹",
 	"on-click": "$HOME/.config/hypr/scripts/DisplayCenter.py",

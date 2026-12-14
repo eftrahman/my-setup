@@ -1,0 +1,9 @@
+#!/bin/sh
+# NetworkManager dispatcher hook from Network Center: when a link comes up,
+# goes down or renews its lease, copy its fresh routes into the per-app tables.
+helper=/usr/local/libexec/netroute-helper
+[ -x "$helper" ] && [ -f /run/netroute/state.json ] || exit 0
+case "$2" in
+  up|down|dhcp4-change|dhcp6-change|reapply) exec "$helper" refresh ;;
+esac
+exit 0

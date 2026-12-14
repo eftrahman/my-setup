@@ -43,7 +43,7 @@
     "battery",
     "custom/display-center",
     "bluetooth#tech",
-    "network#tech",
+    "custom/netlink",
     "pulseaudio#tech",
     "tray#tech",
     "group/notify",

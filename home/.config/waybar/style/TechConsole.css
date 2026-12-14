@@ -121,6 +121,7 @@ tooltip label {
 #custom-display-center,
 #bluetooth,
 #network,
+#custom-netlink,
 #pulseaudio,
 #tray,
 #custom-weather,
@@ -258,8 +259,19 @@ tooltip label {
   color: @cyan;
 }
 
-#network {
+#network,
+#custom-netlink {
   color: #82b7ff;
+}
+
+/* Focused window is a Network Center routed app: show its own link. */
+#custom-netlink.routed {
+  color: #b991ff;
+}
+
+#custom-netlink.down,
+#custom-netlink.disconnected {
+  color: #ff6b81;
 }
 
 #bluetooth {
@@ -352,6 +364,7 @@ tooltip label {
 #custom-display-center:hover,
 #bluetooth:hover,
 #network:hover,
+#custom-netlink:hover,
 #pulseaudio:hover,
 #custom-weather:hover,
 #custom-clipboard-library:hover,

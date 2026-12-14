@@ -11,7 +11,7 @@ wl-clipboard
 xz-utils
 
 # Desktop commands referenced by Hyprland, Waybar, and user scripts.
-# network-manager + GTK bindings back the Network Center panel.
+# network-manager + GTK bindings back the Network Center panel; nftables backs its App Routing.
 bluez
 brightnessctl
 btop
@@ -26,6 +26,7 @@ hyprpaper
 hyprpicker
 hyprsunset
 network-manager
+nftables
 playerctl
 python3-gi
 python3-gi-cairo

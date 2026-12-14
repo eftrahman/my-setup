@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Installed by Network Center: lets the person at the desktop apply
+     per-app network routes without typing a password each launch. -->
+<policyconfig>
+  <action id="dev.eftear.netroute.helper">
+    <description>Apply per-app network routing</description>
+    <message>Authentication is required to change per-app network routing</message>
+    <icon_name>network-wired</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/netroute-helper</annotate>
+  </action>
+</policyconfig>

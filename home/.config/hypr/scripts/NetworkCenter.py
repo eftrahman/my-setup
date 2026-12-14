@@ -7,13 +7,17 @@ get the overview and saved-connection pages; the Wi-Fi and hotspot pages show
 a clear "no adapter" state instead of failing.
 """
 
+import json
 import os
 import re
 import secrets
+import shlex
+import shutil
 import string
 import subprocess
 import sys
 import threading
+import time
 
 import gi
 
@@ -31,6 +35,28 @@ PAGES = (
     ("wifi", "Wi-Fi", "󰖩"),
     ("saved", "Saved", "󰆓"),
     ("hotspot", "Hotspot", "󰀂"),
+    ("routing", "App Routing", "󱂇"),
+)
+
+ROUTES_FILE = os.path.expanduser("~/.config/hypr/netroute/routes.json")
+ROUTE_BUNDLE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "netroute")
+HELPER_PATH = "/usr/local/libexec/netroute-helper"
+BROWSER_DATA_ROOT = os.path.expanduser("~/.local/share/netroute/browsers")
+LAUNCHER_DIR = os.path.expanduser("~/.local/share/applications")
+ROUTABLE_TYPES = ("ethernet", "wifi", "gsm", "bluetooth")
+LINK_COLORS = ("cyan", "violet", "green", "amber", "pink")
+BROWSERS = (
+    ("google-chrome", "Google Chrome", "~/.config/google-chrome"),
+    ("google-chrome-stable", "Google Chrome", "~/.config/google-chrome"),
+    ("chromium", "Chromium", "~/.config/chromium"),
+    ("chromium-browser", "Chromium", "~/.config/chromium"),
+    ("brave-browser", "Brave", "~/.config/BraveSoftware/Brave-Browser"),
+    ("microsoft-edge", "Microsoft Edge", "~/.config/microsoft-edge"),
+)
+PROFILE_COPY_SKIP = (
+    "Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
+    "GrShaderCache", "GraphiteDawnCache", "ShaderCache", "CacheStorage", "ScriptCache",
+    "Singleton*", "*.tmp",
 )
 SIGNAL_ICONS = ("󰤯", "󰤟", "󰤢", "󰤥", "󰤨")
 TYPE_ICONS = {
@@ -62,6 +88,7 @@ CSS = b"""
 @define-color green #78f0c2;
 @define-color amber #ffcc66;
 @define-color red #ff6b81;
+@define-color pink #ff7ad9;
 
 * { font-family: "JetBrainsMono Nerd Font", "Noto Sans"; outline: none; }
 window, #root, dialog, dialog box { background: @bg; color: @text; }
@@ -173,6 +200,61 @@ button:disabled { opacity: .38; }
 spinner { color: @cyan; }
 scrollbar slider { min-width: 6px; min-height: 32px; background: #34415d; border-radius: 9px; }
 scrollbar trough { background: transparent; }
+
+/* ---- App Routing ---- */
+.group-title { margin: 6px 2px 0; color: @muted; font-size: 10px; font-weight: 800; }
+.group-copy { margin: 0 2px; color: @muted; font-size: 10px; }
+.setup-card { padding: 18px 20px; background: alpha(@cyan, .06); border: 1px solid alpha(@cyan, .35); border-radius: 14px; }
+.setup-card.update { background: alpha(@amber, .06); border-color: alpha(@amber, .35); }
+.setup-icon { color: @cyan; font-size: 30px; min-width: 44px; }
+.setup-card.update .setup-icon { color: @amber; }
+.step { color: @muted; font-size: 10px; }
+.step-num { min-width: 18px; min-height: 18px; color: @bg; background: @cyan; border-radius: 9px; font-size: 9px; font-weight: 800; }
+
+.link-tile { padding: 14px 16px; background: @card; border: 1px solid @border; border-radius: 12px; border-left-width: 4px; }
+.link-tile.down { opacity: .55; }
+.link-icon { font-size: 20px; min-width: 30px; }
+.link-rate { color: @text; font-size: 11px; font-weight: 700; }
+.link-foot { color: @muted; font-size: 9px; }
+.link-cyan   { border-left-color: @cyan; }   .link-cyan .link-icon   { color: @cyan; }
+.link-violet { border-left-color: @violet; } .link-violet .link-icon { color: @violet; }
+.link-green  { border-left-color: @green; }  .link-green .link-icon  { color: @green; }
+.link-amber  { border-left-color: @amber; }  .link-amber .link-icon  { color: @amber; }
+.link-pink   { border-left-color: @pink; }   .link-pink .link-icon   { color: @pink; }
+
+.chip { padding: 3px 10px; border-radius: 10px; font-size: 10px; font-weight: 800; }
+.chip.link-cyan   { color: @cyan;   background: alpha(@cyan, .12); }
+.chip.link-violet { color: @violet; background: alpha(@violet, .12); }
+.chip.link-green  { color: @green;  background: alpha(@green, .12); }
+.chip.link-amber  { color: @amber;  background: alpha(@amber, .12); }
+.chip.link-pink   { color: @pink;   background: alpha(@pink, .12); }
+.chip.link-none   { color: @red;    background: alpha(@red, .12); }
+
+.route-card { padding: 10px 12px 10px 14px; background: @card; border: 1px solid @border; border-radius: 12px; }
+.route-card:hover { background: @hover; }
+.route-card.running { border-color: alpha(@green, .55); }
+.route-card.stale { border-color: alpha(@amber, .55); }
+.route-name { color: @text; font-size: 13px; font-weight: 800; }
+.route-meta { margin-top: 2px; color: @muted; font-size: 9px; }
+.app-glyph { min-width: 36px; min-height: 36px; color: @violet; font-size: 18px; background: alpha(@violet, .10); border-radius: 10px; }
+button.icon-only { min-width: 34px; padding: 0; }
+
+popover, popover.background { background: @panel; border: 1px solid @border; border-radius: 10px; }
+popover button.menu-item { min-height: 32px; padding: 0 12px; color: @text; background: transparent; border: 0; border-radius: 7px; box-shadow: none; font-size: 11px; }
+popover button.menu-item:hover { background: @hover; }
+popover button.menu-item.danger { color: @red; }
+
+button.choice { padding: 12px 14px; color: @text; background: @card; border: 1px solid @border; border-radius: 12px; box-shadow: none; }
+button.choice:hover { background: @hover; }
+button.choice:checked { background: alpha(@cyan, .10); border-color: @cyan; }
+.choice-icon { color: @violet; font-size: 20px; min-width: 30px; }
+button.choice:checked .choice-icon { color: @cyan; }
+.choice-title { color: @text; font-size: 12px; font-weight: 800; }
+.choice-copy { color: @muted; font-size: 9px; }
+list.picker { padding: 4px; background: @panel2; border: 1px solid @border; border-radius: 10px; }
+list.picker row { padding: 6px 8px; border-radius: 8px; color: @text; }
+list.picker row:selected { background: alpha(@cyan, .16); color: @text; }
+checkbutton { color: @text; font-size: 11px; }
 """
 
 
@@ -445,6 +527,380 @@ def is_auth_failure(message):
 
 
 # --------------------------------------------------------------------------- #
+# Per-app routing
+#
+# Each routed app runs in a systemd user scope inside a per-link slice
+# (netroute-<link>.slice). The root helper (netroute/netroute-helper, installed
+# once to /usr/local/libexec) marks packets from that slice with nftables and
+# sends them to a routing table that only knows that link. See the helper's
+# docstring for the full picture.
+# --------------------------------------------------------------------------- #
+
+
+class RouteError(RuntimeError):
+    pass
+
+
+def route_slice(iface):
+    """Must stay identical to netroute-helper's slice_name()."""
+    return "netroute-" + re.sub(r"[^A-Za-z0-9_]", "_", iface) + ".slice"
+
+
+def netroute_cgroup():
+    uid = os.getuid()
+    return f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/netroute.slice"
+
+
+def load_routes():
+    try:
+        with open(ROUTES_FILE, encoding="utf-8") as handle:
+            routes = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    return [r for r in routes if isinstance(r, dict) and r.get("id") and r.get("iface")]
+
+
+def save_routes(routes):
+    os.makedirs(os.path.dirname(ROUTES_FILE), exist_ok=True)
+    tmp = ROUTES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(routes, handle, indent=2)
+    os.replace(tmp, ROUTES_FILE)
+
+
+def helper_state():
+    """'missing', 'outdated' (bundled copy differs from the installed one) or 'ok'."""
+    if not os.path.exists(HELPER_PATH):
+        return "missing"
+    try:
+        with open(HELPER_PATH, "rb") as installed, open(os.path.join(ROUTE_BUNDLE, "netroute-helper"), "rb") as bundled:
+            return "ok" if installed.read() == bundled.read() else "outdated"
+    except OSError:
+        return "ok"
+
+
+def helper_call(*args, timeout=60):
+    try:
+        result = subprocess.run(["pkexec", HELPER_PATH, *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise RouteError("The routing helper did not answer in time") from error
+    if result.returncode in (126, 127) and not result.stdout:
+        raise RouteError("Permission to change routing was not granted")
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout).strip().replace("netroute-helper: ", "")
+        raise RouteError(message or f"routing helper failed ({result.returncode})")
+    try:
+        return json.loads(result.stdout or "{}")
+    except ValueError:
+        return {}
+
+
+def running_scopes():
+    """Map route id -> set of link slices its live processes run in."""
+    root, found = netroute_cgroup(), {}
+    try:
+        slices = os.listdir(root)
+    except OSError:
+        return found
+    for slice_dir in slices:
+        if not slice_dir.endswith(".slice"):
+            continue
+        try:
+            entries = os.listdir(os.path.join(root, slice_dir))
+        except OSError:
+            continue
+        for entry in entries:
+            match = re.match(r"^netroute-app-([a-z0-9]+)-\d+\.scope$", entry)
+            if not match:
+                continue
+            try:
+                with open(os.path.join(root, slice_dir, entry, "cgroup.procs"), encoding="ascii") as handle:
+                    alive = bool(handle.read().strip())
+            except OSError:
+                alive = False
+            if alive:
+                found.setdefault(match.group(1), set()).add(slice_dir)
+    return found
+
+
+def link_names():
+    try:
+        return sorted(os.listdir("/sys/class/net"))
+    except OSError:
+        return []
+
+
+def link_is_up(iface):
+    try:
+        with open(f"/sys/class/net/{iface}/operstate", encoding="ascii") as handle:
+            return handle.read().strip() in ("up", "unknown")
+    except OSError:
+        return False
+
+
+def link_counters(iface):
+    values = []
+    for name in ("rx_bytes", "tx_bytes"):
+        try:
+            with open(f"/sys/class/net/{iface}/statistics/{name}", encoding="ascii") as handle:
+                values.append(int(handle.read().strip()))
+        except (OSError, ValueError):
+            values.append(0)
+    return values
+
+
+def read_reserved(connections):
+    """Map device -> True when its active profile never takes the default route."""
+    reserved = {}
+    for conn in connections:
+        if not conn["active"] or not conn["device"] or conn["type"] not in ("802-3-ethernet", "802-11-wireless", "gsm", "bluetooth"):
+            continue
+        try:
+            value = nmcli("-g", "ipv4.never-default", "connection", "show", "uuid", conn["uuid"]).strip()
+        except NmcliError:
+            continue
+        reserved[conn["device"]] = value == "yes"
+    return reserved
+
+
+def default_link():
+    """Interface the system sends ordinary traffic through (lowest-metric default)."""
+    try:
+        output = subprocess.run(["ip", "-j", "-4", "route", "show", "default"], capture_output=True, text=True, timeout=5).stdout
+        routes = json.loads(output or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    routes = [r for r in routes if r.get("dev")]
+    routes.sort(key=lambda r: r.get("metric", 0))
+    return routes[0]["dev"] if routes else None
+
+
+def sync_routes(routes):
+    """Tell the helper which links need rules: every route's link plus links still in use."""
+    links = {r["iface"] for r in routes}
+    busy = set().union(*running_scopes().values())
+    links |= {name for name in link_names() if route_slice(name) in busy}
+    return helper_call("sync", *sorted(links))
+
+
+def start_slice(iface):
+    result = subprocess.run(
+        ["systemctl", "--user", "start", route_slice(iface)], capture_output=True, text=True, timeout=20
+    )
+    if result.returncode != 0:
+        raise RouteError(f"Could not create the {iface} slice: {result.stderr.strip()}")
+
+
+def detect_browsers():
+    found = []
+    for binary, title, config in BROWSERS:
+        path = shutil.which(binary)
+        if path and not any(b["title"] == title for b in found):
+            found.append({"binary": binary, "title": title, "config": os.path.expanduser(config)})
+    return found
+
+
+def browser_profiles(config_dir):
+    try:
+        with open(os.path.join(config_dir, "Local State"), encoding="utf-8") as handle:
+            cache = json.load(handle).get("profile", {}).get("info_cache", {})
+    except (OSError, ValueError):
+        return []
+    profiles = []
+    for directory, info in cache.items():
+        if os.path.isdir(os.path.join(config_dir, directory)):
+            profiles.append({
+                "dir": directory,
+                "name": info.get("name") or directory,
+                "email": info.get("user_name") or "",
+            })
+    return sorted(profiles, key=lambda p: p["name"].lower())
+
+
+def copy_browser_profile(config_dir, directory, data_dir):
+    target = os.path.join(data_dir, "Default")
+    if os.path.exists(target):
+        raise RouteError(f"{target} already exists")
+    os.makedirs(data_dir, exist_ok=True)
+    shutil.copytree(
+        os.path.join(config_dir, directory),
+        target,
+        symlinks=True,
+        ignore=shutil.ignore_patterns(*PROFILE_COPY_SKIP),
+        ignore_dangling_symlinks=True,
+    )
+
+
+def route_command(route):
+    if route.get("kind") == "browser":
+        binary = shutil.which(route.get("binary", "")) or route.get("binary", "google-chrome")
+        return [binary, f"--user-data-dir={route['data_dir']}", "--no-first-run", "--no-default-browser-check"]
+    return list(route.get("command") or [])
+
+
+def launch_route(route, routes):
+    iface = route["iface"]
+    if helper_state() == "missing":
+        raise RouteError("App routing is not set up yet: open Network Center › App Routing")
+    if not link_is_up(iface):
+        raise RouteError(f"{iface} is not connected, so {route['name']} would have no internet")
+    command = route_command(route)
+    if not command or not shutil.which(command[0]):
+        raise RouteError(f"Cannot find the program for {route['name']}")
+    start_slice(iface)
+    sync_routes(routes)
+    unit = f"netroute-app-{route['id']}-{int(time.time() * 1000)}"
+    process = subprocess.Popen(
+        ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
+         f"--slice={route_slice(iface)}", f"--description={route['name']} via {iface}", "--", *command],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    # systemd-run --scope execs the app, so process.pid is the app itself.
+    subprocess.Popen(
+        [sys.executable, os.path.realpath(__file__), "--adopt",
+         os.path.join(netroute_cgroup(), route_slice(iface), unit + ".scope"), str(process.pid)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def read_pids(path):
+    try:
+        with open(path, encoding="ascii") as handle:
+            return {int(p) for p in handle.read().split()}
+    except (OSError, ValueError):
+        return set()
+
+
+def parent_pid(pid):
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
+            return int(handle.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def adopt_processes(scope_dir, root_pid, seconds=90):
+    """Keep a routed app's process tree inside its route scope.
+
+    Chromium and Electron apps move their main process into a systemd scope of
+    their own (app-<id>-<pid>.scope) a moment after starting. Helpers spawned
+    after that (a restarted network service, for example) would then bypass
+    the route, so move the tree back; children inherit the scope from then on.
+    """
+    procs = os.path.join(scope_dir, "cgroup.procs")
+    give_up = time.monotonic() + 10
+    while not os.path.exists(procs):  # systemd-run registers the scope a moment after start
+        if time.monotonic() > give_up:
+            return 1
+        time.sleep(0.1)
+    deadline = time.monotonic() + seconds
+    known, uid = {root_pid}, os.getuid()
+    started = time.monotonic()
+    while time.monotonic() < deadline and os.path.exists(procs):
+        members = read_pids(procs)
+        known = {p for p in known | members if os.path.exists(f"/proc/{p}")}
+        for entry in os.listdir("/proc"):
+            if entry.isdigit() and int(entry) not in known and parent_pid(int(entry)) in known:
+                known.add(int(entry))
+        for pid in known - members:
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != uid:
+                    continue
+                with open(procs, "w", encoding="ascii") as handle:
+                    handle.write(str(pid))
+            except OSError:
+                pass
+        time.sleep(0.25 if time.monotonic() - started < 10 else 1.0)
+    return 0
+
+
+def stop_route(route):
+    subprocess.run(
+        ["systemctl", "--user", "stop", f"netroute-app-{route['id']}-*.scope"],
+        capture_output=True, text=True, timeout=30,
+    )
+
+
+def exit_ip(iface=None):
+    """Public IPv4 address seen by the internet, optionally through a routed link."""
+    command = ["curl", "-s", "-4", "--max-time", "8", "https://api.ipify.org"]
+    if iface:
+        command = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                   f"--slice={route_slice(iface)}", "--", *command]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+    address = result.stdout.strip()
+    if result.returncode != 0 or not re.match(r"^[0-9.]{7,15}$", address):
+        return None
+    return address
+
+
+def launcher_path(route_id):
+    return os.path.join(LAUNCHER_DIR, f"netroute-{route_id}.desktop")
+
+
+def write_launcher(route):
+    os.makedirs(LAUNCHER_DIR, exist_ok=True)
+    script = os.path.realpath(__file__)
+    name = route["name"].replace("\n", " ")
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={name} ({route['iface']})",
+        f"GenericName=Routed through {route['iface']}",
+        f"Comment=Opens {name} with its traffic sent through {route['iface']} (Network Center)",
+        f"Exec={script} --launch {route['id']}",
+        f"Icon={route.get('icon') or 'network-wired'}",
+        "Terminal=false",
+        "Categories=Network;",
+        "Keywords=route;network;ethernet;",
+        "StartupNotify=true",
+    ]
+    with open(launcher_path(route["id"]), "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
+def remove_launcher(route_id):
+    try:
+        os.remove(launcher_path(route_id))
+    except OSError:
+        pass
+
+
+def desktop_command(app):
+    """Command list from a .desktop entry, without %u/%F field codes."""
+    try:
+        parts = shlex.split(app.get_commandline() or "")
+    except ValueError:
+        return []
+    return [p for p in parts if not re.fullmatch(r"%[a-zA-Z]", p)]
+
+
+def human_rate(value):
+    for unit in ("B/s", "KB/s", "MB/s", "GB/s"):
+        if value < 1024 or unit == "GB/s":
+            return f"{value:.0f} {unit}" if unit == "B/s" else f"{value:.1f} {unit}"
+        value /= 1024
+    return ""
+
+
+def cli_launch(route_id):
+    """`NetworkCenter.py --launch ID`: used by the app-launcher entries."""
+    routes = load_routes()
+    route = next((r for r in routes if r["id"] == route_id), None)
+    try:
+        if route is None:
+            raise RouteError(f"No routed app with id {route_id}; it may have been removed")
+        launch_route(route, routes)
+    except (RouteError, OSError, subprocess.SubprocessError) as error:
+        subprocess.run(["notify-send", "-a", "Network Center", "-i", "network-error",
+                        "Could not launch routed app", str(error)], check=False)
+        return 1
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # UI helpers
 # --------------------------------------------------------------------------- #
 
@@ -548,6 +1004,14 @@ class NetworkCenter(Gtk.Application):
         self.selected_uuid = None
         self.hotspot_loaded = False
         self.refresh_running = False
+        self.routes = []
+        self.route_running = {}
+        self.route_helper = "missing"
+        self.route_default = None
+        self.route_signature = None
+        self.reserved = {}
+        self.rate_labels = {}
+        self.rate_samples = {}
 
     # ---- lifecycle -------------------------------------------------------- #
 
@@ -564,7 +1028,7 @@ class NetworkCenter(Gtk.Application):
         for arg in args:
             if arg.startswith("--page="):
                 self.page = arg.split("=", 1)[1]
-            elif arg in ("--hotspot", "--wifi", "--saved", "--overview"):
+            elif arg in ("--hotspot", "--wifi", "--saved", "--overview", "--routing"):
                 self.page = arg[2:]
         self.activate()
         if self.window:
@@ -581,6 +1045,7 @@ class NetworkCenter(Gtk.Application):
         self.show_page(self.page)
         self.refresh(rescan=True)
         GLib.timeout_add_seconds(6, self.on_tick)
+        GLib.timeout_add(1500, self.on_rate_tick)
 
     def on_tick(self):
         if not self.window:
@@ -654,7 +1119,7 @@ class NetworkCenter(Gtk.Application):
                         scan_error = str(error)
                         if rescan:
                             networks = scan_wifi(iface, False)
-            return general, devices, details, connections, saved, iface, ap, networks, scan_error
+            return general, devices, details, connections, saved, iface, ap, networks, scan_error, read_reserved(connections)
 
         def done(result, error):
             self.refresh_running = False
@@ -662,7 +1127,7 @@ class NetworkCenter(Gtk.Application):
                 self.status(str(error), "bad")
                 return
             (self.general, self.devices, self.details, self.connections, self.saved_ssids,
-             self.wifi_iface, self.ap_capable, self.networks, scan_error) = result
+             self.wifi_iface, self.ap_capable, self.networks, scan_error, self.reserved) = result
             self.render_all()
             if scan_error and not quiet:
                 self.status(f"Scan: {scan_error}", "warn")
@@ -709,13 +1174,14 @@ class NetworkCenter(Gtk.Application):
         self.stack.add_named(self.build_wifi_page(), "wifi")
         self.stack.add_named(self.build_saved_page(), "saved")
         self.stack.add_named(self.build_hotspot_page(), "hotspot")
+        self.stack.add_named(self.build_routing_page(), "routing")
         body.pack_start(self.stack, True, True, 0)
 
         statusbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         statusbar.set_name("statusbar")
         self.status_label = label("Ready")
         statusbar.pack_start(self.status_label, True, True, 0)
-        statusbar.pack_end(label("F5 rescan  •  Ctrl+1-4 pages  •  Esc close", xalign=1.0), False, False, 0)
+        statusbar.pack_end(label("F5 rescan  •  Ctrl+1-5 pages  •  Esc close", xalign=1.0), False, False, 0)
         root.pack_start(statusbar, False, False, 0)
         self.window.add(root)
 
@@ -775,7 +1241,7 @@ class NetworkCenter(Gtk.Application):
         if event.keyval == Gdk.KEY_F5:
             self.refresh(rescan=True)
             return True
-        if control and Gdk.KEY_1 <= event.keyval <= Gdk.KEY_4:
+        if control and Gdk.KEY_1 <= event.keyval < Gdk.KEY_1 + len(PAGES):
             self.show_page(PAGES[event.keyval - Gdk.KEY_1][0])
             return True
         return False
@@ -795,6 +1261,7 @@ class NetworkCenter(Gtk.Application):
         self.render_wifi()
         self.render_saved()
         self.render_hotspot()
+        self.render_routing()
 
     # ---- overview page ---------------------------------------------------- #
 
@@ -1572,6 +2039,821 @@ class NetworkCenter(Gtk.Application):
 
         self.run_async(work, done, "Starting hotspot…" if start else "Saving hotspot settings…")
 
+    # ---- app routing page ------------------------------------------------- #
+
+    def build_routing_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        page.get_style_context().add_class("page")
+        self.route_new = css_button("󰐕  New route", "primary", tooltip="Pick an app and the link it should use (Ctrl+N)")
+        self.route_new.connect("clicked", lambda *_: self.open_route_dialog())
+        self.routing_header = page_header(
+            "App Routing", "Choose which network link each app uses", self.route_new
+        )
+        page.pack_start(self.routing_header, False, False, 0)
+        self.routing_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for side in ("start", "end"):
+            getattr(self.routing_box, f"set_margin_{side}")(22)
+        self.routing_box.set_margin_top(16)
+        self.routing_box.set_margin_bottom(18)
+        page.pack_start(scrolled(self.routing_box), True, True, 0)
+        return page
+
+    def routable_links(self):
+        links = [d for d in self.devices if d["type"] in ROUTABLE_TYPES]
+        known = {d["device"] for d in links}
+        # Keep links that routes point at even when unplugged, so they show as down.
+        for route in self.routes:
+            if route["iface"] not in known:
+                known.add(route["iface"])
+                links.append({"device": route["iface"], "type": "ethernet", "state": "unavailable", "connection": "--"})
+        return links
+
+    def link_color(self, iface):
+        names = [d["device"] for d in self.routable_links()]
+        return LINK_COLORS[names.index(iface) % len(LINK_COLORS)] if iface in names else "none"
+
+    def load_routing_state(self):
+        self.routes = load_routes()
+        self.route_running = running_scopes()
+        self.route_helper = helper_state()
+        self.route_default = default_link()
+
+    def render_routing(self, force=False):
+        self.load_routing_state()
+        links = self.routable_links()
+        signature = repr((
+            self.route_helper, self.route_default, self.routes, self.reserved, sorted((k, sorted(v)) for k, v in self.route_running.items()),
+            [(d["device"], d["state"], d["connection"], self.details.get(d["device"], {}).get("ip4"),
+              self.details.get(d["device"], {}).get("gateway")) for d in links],
+        ))
+        running = sum(1 for r in self.routes if r["id"] in self.route_running)
+        self.nav_badges["routing"].set_text(f"{running}/{len(self.routes)}" if self.routes else "")
+        if signature == self.route_signature and not force:
+            return
+        self.route_signature = signature
+        self.routing_header.copy_label.set_text(
+            f"{len(links)} links  •  {len(self.routes)} routed apps  •  {running} running"
+            if self.routes else "Choose which network link each app uses"
+        )
+
+        clear(self.routing_box)
+        self.rate_labels = {}
+        if self.route_helper != "ok":
+            self.routing_box.pack_start(self.setup_card(), False, False, 0)
+
+        self.routing_box.pack_start(label("LINKS", "group-title"), False, False, 0)
+        tiles = Gtk.FlowBox()
+        tiles.set_selection_mode(Gtk.SelectionMode.NONE)
+        tiles.set_homogeneous(True)
+        tiles.set_min_children_per_line(1)
+        tiles.set_max_children_per_line(3)
+        tiles.set_column_spacing(10)
+        tiles.set_row_spacing(10)
+        for device in links:
+            tiles.add(self.link_tile(device))
+        if not links:
+            tiles.add(label("NetworkManager reports no wired or wireless links.", "hint"))
+        self.routing_box.pack_start(tiles, False, False, 0)
+        if len([d for d in links if d["state"] == "connected"]) < 2:
+            self.routing_box.pack_start(
+                label("Only one link is connected right now. Routes still work: plug in a second adapter "
+                      "(USB Ethernet, Wi-Fi, phone tethering) and pick it per app.", "group-copy", wrap=True),
+                False, False, 0,
+            )
+
+        title = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        title.pack_start(label("ROUTED APPS", "group-title"), True, True, 0)
+        self.routing_box.pack_start(title, False, False, 6)
+        if not self.routes:
+            self.routing_box.pack_start(self.routes_empty(), False, False, 0)
+        for route in self.routes:
+            self.routing_box.pack_start(self.route_card(route), False, False, 0)
+
+        self.routing_box.pack_start(
+            label("How it works: each routed app starts in its own group, and only that group's traffic is sent "
+                  "through the chosen link. If that link goes down, the app goes offline instead of silently "
+                  "switching to another link. DNS lookups still use your system resolver. An app that is already "
+                  "open outside a route keeps using the default link, so close it first.", "group-copy", wrap=True),
+            False, False, 8,
+        )
+        self.routing_box.show_all()
+        self.update_rates()
+
+    def setup_card(self):
+        update = self.route_helper == "outdated"
+        card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        card.get_style_context().add_class("setup-card")
+        if update:
+            card.get_style_context().add_class("update")
+        card.pack_start(label("󰒓" if update else "󱂇", "setup-icon", xalign=0.5, ellipsize=False), False, False, 0)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        if update:
+            texts.pack_start(label("Routing helper update available", "card-title"), False, False, 0)
+            texts.pack_start(label("Your dotfiles ship a newer routing helper than the one installed. "
+                                   "Updating asks for your password once.", "section-copy", wrap=True), False, False, 0)
+        else:
+            texts.pack_start(label("One-time setup", "card-title"), False, False, 0)
+            texts.pack_start(label("Routing apps needs a small system helper that can change firewall and routing "
+                                   "rules. You type your password once; after that, launching routed apps never asks again.",
+                                   "section-copy", wrap=True), False, False, 0)
+            steps = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+            for number, text in (("1", "Install helper"), ("2", "Create a route"), ("3", "Launch the app")):
+                step = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                step.pack_start(label(number, "step-num", xalign=0.5, ellipsize=False), False, False, 0)
+                step.pack_start(label(text, "step", ellipsize=False), False, False, 0)
+                steps.pack_start(step, False, False, 0)
+            texts.pack_start(steps, False, False, 6)
+        card.pack_start(texts, True, True, 0)
+        button = css_button("Update helper" if update else "Enable app routing", "primary")
+        button.set_valign(Gtk.Align.CENTER)
+        button.connect("clicked", lambda *_: self.install_helper())
+        card.pack_end(button, False, False, 0)
+        return card
+
+    def link_tile(self, device):
+        iface = device["device"]
+        info = self.details.get(iface, {})
+        connected = device["state"] == "connected"
+        tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        for name in ("link-tile", f"link-{self.link_color(iface)}", "" if connected else "down"):
+            if name:
+                tile.get_style_context().add_class(name)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top.pack_start(label(TYPE_ICONS.get(device["type"], "󰛳"), "link-icon", ellipsize=False), False, False, 0)
+        names = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        names.pack_start(label(iface, "card-title"), False, False, 0)
+        conn = device["connection"] if device["connection"] not in ("--", "") else device["type"]
+        names.pack_start(label(conn, "row-meta"), False, False, 0)
+        top.pack_start(names, True, True, 0)
+        reserved = self.reserved.get(iface, False)
+        if not connected:
+            top.pack_end(pill("DOWN", "bad"), False, False, 0)
+        elif reserved:
+            top.pack_end(pill("RESERVED", "warn"), False, False, 0)
+        elif iface == self.route_default:
+            top.pack_end(pill("DEFAULT", "on"), False, False, 0)
+        elif not info.get("gateway"):
+            top.pack_end(pill("NO GATEWAY", "warn"), False, False, 0)
+        tile.pack_start(top, False, False, 0)
+        address = ", ".join(a.split("/")[0] for a in info.get("ip4", [])) or "No address"
+        tile.pack_start(label(f"{address}  →  {info.get('gateway') or 'no gateway'}", "kv-value"), False, False, 0)
+        rate = label("↓ —   ↑ —", "link-rate")
+        self.rate_labels[iface] = rate
+        tile.pack_start(rate, False, False, 0)
+        count = sum(1 for r in self.routes if r["iface"] == iface)
+        foot = f"{count} app{'s' if count != 1 else ''} routed here" if count else "No apps routed here"
+        if reserved:
+            foot += "  •  nothing else uses this link"
+        elif iface == self.route_default:
+            foot += "  •  everything else uses this link"
+        tile.pack_start(label(foot, "link-foot"), False, False, 0)
+        if connected and iface in self.reserved:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.pack_start(label("Reserve for routed apps only", "link-foot"), True, True, 0)
+            switch = Gtk.Switch()
+            switch.set_active(reserved)
+            switch.set_valign(Gtk.Align.CENTER)
+            switch.set_tooltip_text("On: the system never sends ordinary traffic here, even as a backup. "
+                                    "Only apps you route to this link use it.")
+            switch.connect("state-set", lambda _s, state, i=iface: self.on_reserve(i, state))
+            row.pack_end(switch, False, False, 0)
+            tile.pack_start(row, False, False, 2)
+        return tile
+
+    def on_reserve(self, iface, reserve):
+        conn = next((c for c in self.connections if c["active"] and c["device"] == iface), None)
+        if not conn:
+            self.status(f"{iface} has no active profile", "warn")
+            return True
+        others = [d for d, r in self.reserved.items() if d != iface and not r
+                  and any(x["device"] == d and x["state"] == "connected" for x in self.devices)]
+        if reserve and not others and not self.confirm(
+            f"Reserve {iface}?",
+            "No other connected link would be left for ordinary traffic, so everything except routed apps "
+            "would go offline.",
+            accept="Reserve anyway",
+        ):
+            return True
+        value = "yes" if reserve else "no"
+
+        def work():
+            nmcli("connection", "modify", "uuid", conn["uuid"], "ipv4.never-default", value, "ipv6.never-default", value)
+            nmcli("device", "reapply", iface, timeout=60)
+            if load_routes() and helper_state() != "missing":
+                sync_routes(load_routes())
+
+        def done(_result, error):
+            if error:
+                self.status(f"Could not change {iface}: {error}", "bad")
+            else:
+                self.status(f"{iface} is reserved: only routed apps use it" if reserve
+                            else f"{iface} can carry ordinary traffic again (as a backup to the default link)", "good")
+            self.refresh()
+
+        self.run_async(work, done, f"Updating {iface}…")
+        return False
+
+    def routes_empty(self):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        card.get_style_context().add_class("card")
+        card.pack_start(label("󱂇", "empty-icon", xalign=0.5), False, False, 0)
+        card.pack_start(label("No routed apps yet", "empty-title", xalign=0.5), False, False, 0)
+        copy = label("Example: put your work Chrome account on one Ethernet link and your personal account on "
+                     "another. Each one opens as its own window and uses only its link.", "empty-copy", xalign=0.5, wrap=True)
+        copy.set_justify(Gtk.Justification.CENTER)
+        copy.set_max_width_chars(70)
+        card.pack_start(copy, False, False, 0)
+        button = css_button("󰐕  Create your first route", "primary")
+        button.set_halign(Gtk.Align.CENTER)
+        button.connect("clicked", lambda *_: self.open_route_dialog())
+        card.pack_start(button, False, False, 10)
+        return card
+
+    def route_status(self, route):
+        slices = self.route_running.get(route["id"], set())
+        if slices and route_slice(route["iface"]) not in slices:
+            return "stale"
+        if slices:
+            return "running"
+        if not link_is_up(route["iface"]):
+            return "down"
+        return "ready"
+
+    def route_card(self, route):
+        state = self.route_status(route)
+        card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        card.get_style_context().add_class("route-card")
+        if state in ("running", "stale"):
+            card.get_style_context().add_class(state)
+
+        card.pack_start(self.app_icon(route.get("icon"), "󰏗" if route.get("kind") == "browser" else "󰀻"), False, False, 0)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        texts.set_valign(Gtk.Align.CENTER)
+        texts.pack_start(label(route["name"], "route-name"), False, False, 0)
+        texts.pack_start(label(route.get("summary") or " ".join(route_command(route)), "route-meta"), False, False, 0)
+        card.pack_start(texts, True, True, 0)
+
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        controls.set_valign(Gtk.Align.CENTER)
+        color = self.link_color(route["iface"])
+        device = next((d for d in self.routable_links() if d["device"] == route["iface"]), {})
+        chip = label(f"{TYPE_ICONS.get(device.get('type'), '󰈀')}  {route['iface']}", f"chip link-{color}", xalign=0.5, ellipsize=False)
+        chip.set_valign(Gtk.Align.CENTER)
+        chip.set_tooltip_text(f"Traffic goes through {route['iface']}")
+        controls.pack_start(chip, False, False, 0)
+        pills = {
+            "running": ("RUNNING", "on", "Open in a routed window"),
+            "stale": ("RESTART TO APPLY", "warn", "Still running on the old link"),
+            "down": ("LINK DOWN", "bad", "Connect the link to launch"),
+            "ready": ("READY", "off", ""),
+        }
+        text, kind, tip = pills[state]
+        state_pill = pill(text, kind)
+        if tip:
+            state_pill.set_tooltip_text(tip)
+        controls.pack_start(state_pill, False, False, 0)
+
+        if state == "running":
+            primary = css_button("Stop", "danger", tooltip="Close every window of this routed app")
+            primary.connect("clicked", lambda *_: self.on_route_stop(route))
+        elif state == "stale":
+            primary = css_button("Restart", "primary", tooltip=f"Close and reopen on {route['iface']}")
+            primary.connect("clicked", lambda *_: self.on_route_restart(route))
+        else:
+            primary = css_button("Launch", "primary", tooltip=f"Open {route['name']} through {route['iface']}")
+            primary.set_sensitive(state != "down")
+            primary.connect("clicked", lambda *_: self.on_route_launch(route))
+        controls.pack_start(primary, False, False, 0)
+        controls.pack_start(self.route_menu(route, state), False, False, 0)
+        card.pack_end(controls, False, False, 0)
+        return card
+
+    def app_icon(self, icon_name, fallback):
+        if icon_name:
+            try:
+                gicon = Gio.Icon.new_for_string(icon_name)
+                image = Gtk.Image.new_from_gicon(gicon, Gtk.IconSize.DND)
+                image.set_pixel_size(34)
+                theme = Gtk.IconTheme.get_default()
+                if os.path.isabs(icon_name) or theme.lookup_by_gicon(gicon, 34, 0):
+                    image.set_valign(Gtk.Align.CENTER)
+                    return image
+            except GLib.Error:
+                pass
+        glyph = label(fallback, "app-glyph", xalign=0.5, ellipsize=False)
+        glyph.set_valign(Gtk.Align.CENTER)
+        return glyph
+
+    def route_menu(self, route, state):
+        button = Gtk.MenuButton()
+        button.add(label("󰇙", xalign=0.5, ellipsize=False))
+        button.get_style_context().add_class("action")
+        button.get_style_context().add_class("icon-only")
+        button.set_tooltip_text("More")
+        popover = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+        box.set_margin_top(6)
+        box.set_margin_bottom(6)
+        items = [
+            ("󰏫  Edit…", lambda: self.open_route_dialog(route), ""),
+            ("󰖟  Test this link", lambda: self.verify_route(route), ""),
+        ]
+        if state in ("running", "stale"):
+            items.append(("󰑐  Restart", lambda: self.on_route_restart(route), ""))
+        if route.get("kind") == "browser" and route.get("data_dir"):
+            items.append(("󰉋  Open profile folder", lambda: self.open_folder(route["data_dir"]), ""))
+        items.append(("󰆴  Remove", lambda: self.on_route_remove(route), "danger"))
+        for text, callback, extra in items:
+            item = Gtk.Button(label=text)
+            item.get_style_context().add_class("menu-item")
+            if extra:
+                item.get_style_context().add_class(extra)
+            item.get_child().set_xalign(0.0)
+            item.connect("clicked", lambda _b, cb=callback: (popover.popdown(), cb()))
+            box.pack_start(item, False, False, 0)
+        box.show_all()
+        popover.add(box)
+        button.set_popover(popover)
+        return button
+
+    # ---- routing: live rates ---------------------------------------------- #
+
+    def on_rate_tick(self):
+        if not self.window:
+            return False
+        if self.page == "routing":
+            self.update_rates()
+        return True
+
+    def update_rates(self):
+        now = time.monotonic()
+        for iface, widget in self.rate_labels.items():
+            rx, tx = link_counters(iface)
+            previous = self.rate_samples.get(iface)
+            self.rate_samples[iface] = (now, rx, tx)
+            if not previous or now - previous[0] <= 0:
+                continue
+            span = now - previous[0]
+            down, up = max(0, rx - previous[1]) / span, max(0, tx - previous[2]) / span
+            widget.set_text(f"↓ {human_rate(down)}   ↑ {human_rate(up)}")
+
+    # ---- routing: actions ------------------------------------------------- #
+
+    def install_helper(self):
+        script = os.path.join(ROUTE_BUNDLE, "install.sh")
+        if not os.path.exists(script):
+            self.status(f"Missing {script}: deploy the netroute folder first", "bad")
+            return
+
+        def work():
+            result = subprocess.run(["pkexec", "/bin/sh", script], capture_output=True, text=True, timeout=300)
+            if result.returncode in (126, 127):
+                raise RouteError("Setup cancelled")
+            if result.returncode != 0:
+                raise RouteError((result.stderr or result.stdout).strip() or "Setup failed")
+            # Re-apply rules for apps that are already running with the new helper.
+            if load_routes():
+                try:
+                    sync_routes(load_routes())
+                except RouteError:
+                    pass
+            return result.stdout.strip()
+
+        def done(_result, error):
+            if error:
+                self.status(str(error), "bad" if "cancelled" not in str(error) else "warn")
+            else:
+                self.status("App routing is ready: create a route and launch it", "good")
+            self.render_routing(force=True)
+
+        self.run_async(work, done, "Waiting for your password…")
+
+    def on_route_launch(self, route):
+        def work():
+            launch_route(route, load_routes())
+
+        def done(_result, error):
+            if error:
+                self.status(str(error), "bad")
+                self.render_routing(force=True)
+                return
+            self.status(f"Launching {route['name']} through {route['iface']}…", "good")
+            GLib.timeout_add(1200, lambda: (self.render_routing(), False)[1])
+            GLib.timeout_add(4500, lambda: (self.check_launch(route), False)[1])
+
+        self.run_async(work, done, f"Preparing {route['iface']} for {route['name']}…")
+
+    def check_launch(self, route):
+        if not self.window:
+            return
+        self.render_routing()
+        if route["id"] not in running_scopes():
+            self.status(
+                f"{route['name']} closed right away. If it was already open, close it and launch again from here "
+                "(the window that was already open is not routed).",
+                "warn",
+            )
+
+    def on_route_stop(self, route, then=None):
+        def done(_result, error):
+            if error:
+                self.status(str(error), "bad")
+            elif not then:
+                self.status(f"Stopped {route['name']}", "good")
+            GLib.timeout_add(600, lambda: (self.render_routing(), False)[1])
+            if then and not error:
+                GLib.timeout_add(1500, lambda: (then(), False)[1])
+
+        self.run_async(lambda: stop_route(route), done, f"Closing {route['name']}…")
+
+    def on_route_restart(self, route):
+        current = next((r for r in load_routes() if r["id"] == route["id"]), route)
+        self.on_route_stop(current, then=lambda: self.on_route_launch(current))
+
+    def on_route_remove(self, route):
+        extra = ""
+        if route.get("kind") == "browser":
+            extra = f"\n\nIts browser profile stays in {route['data_dir']}; delete that folder yourself if you no longer need it."
+        if not self.confirm(f"Remove “{route['name']}”?",
+                            "The route and its app-launcher entry are removed; if the app is running it is closed." + extra,
+                            accept="Remove"):
+            return
+
+        def work():
+            stop_route(route)
+            routes = [r for r in load_routes() if r["id"] != route["id"]]
+            save_routes(routes)
+            remove_launcher(route["id"])
+            if helper_state() != "missing":
+                try:
+                    sync_routes(routes)
+                except RouteError:
+                    pass
+
+        self.run_async(work, lambda _r, error: self.after_route_change(error, f"Removed {route['name']}"), "Removing route…")
+
+    def after_route_change(self, error, success):
+        self.status(str(error), "bad") if error else self.status(success, "good")
+        self.render_routing(force=True)
+
+    def verify_route(self, route):
+        iface = route["iface"]
+        if self.route_helper == "missing":
+            self.status("Enable app routing first", "warn")
+            return
+
+        def work():
+            if not link_is_up(iface):
+                raise RouteError(f"{iface} is down")
+            start_slice(iface)
+            sync_routes(load_routes())
+            return exit_ip(iface), exit_ip(None)
+
+        def done(result, error):
+            if error:
+                self.status(f"Test failed: {error}", "bad")
+                return
+            routed, system = result
+            if not routed:
+                self.status(f"{iface}: no internet through this link (check its gateway and cable)", "bad")
+            elif iface == self.route_default or routed != system:
+                self.status(f"{iface} works  •  apps routed here appear as {routed}  •  everything else as {system or '?'}", "good")
+            else:
+                self.status(f"{iface} works and reaches the internet as {routed}  •  your other links share the same public address", "good")
+
+        self.run_async(work, done, f"Testing {iface}: asking api.ipify.org for the public address…")
+
+    def open_folder(self, path):
+        try:
+            subprocess.Popen(["xdg-open", path], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            self.status(str(error), "bad")
+
+    # ---- routing: create / edit dialog ------------------------------------ #
+
+    def choice_button(self, icon, title, copy):
+        button = Gtk.ToggleButton()
+        button.get_style_context().add_class("choice")
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        box.pack_start(label(icon, "choice-icon", xalign=0.5, ellipsize=False), False, False, 0)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        texts.pack_start(label(title, "choice-title"), False, False, 0)
+        texts.pack_start(label(copy, "choice-copy", wrap=True), False, False, 0)
+        box.pack_start(texts, True, True, 0)
+        button.add(box)
+        return button
+
+    def exclusive(self, buttons, on_change=None):
+        """Make toggle buttons behave like radio cards."""
+        def toggled(button):
+            if getattr(self, "_exclusive_lock", False):
+                return
+            self._exclusive_lock = True
+            for other in buttons:
+                other.set_active(other is button)
+            self._exclusive_lock = False
+            if on_change:
+                on_change(button)
+        for button in buttons:
+            button.connect("toggled", toggled)
+
+    def open_route_dialog(self, route=None):
+        editing = route is not None
+        links = [d for d in self.routable_links()]
+        if not links:
+            self.status("No wired or wireless links to route through", "warn")
+            return
+        browsers = detect_browsers()
+
+        dialog = Gtk.Dialog(transient_for=self.window, modal=True)
+        dialog.set_title("Edit route" if editing else "New route")
+        dialog.set_default_size(560, 640)
+        area = dialog.get_content_area()
+        area.set_spacing(10)
+        for side in ("start", "end"):
+            getattr(area, f"set_margin_{side}")(20)
+        area.set_margin_top(18)
+        area.set_margin_bottom(12)
+        area.pack_start(label("Edit route" if editing else "Route an app through a link", "section-title"), False, False, 0)
+        area.pack_start(label("The app opens in its own window and uses only the link you pick.", "section-copy"), False, False, 0)
+
+        form = {"kind": route.get("kind") if editing else ("browser" if browsers else "app")}
+
+        # -- step 1: what to route (new routes only)
+        source_stack = Gtk.Stack()
+        source_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        if not editing:
+            area.pack_start(label("WHAT", "form-label"), False, False, 6)
+            kinds = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            kinds.set_homogeneous(True)
+            browser_choice = self.choice_button("󰊯", "Browser account", "A separate Chrome-style window with its own sign-in")
+            app_choice = self.choice_button("󰀻", "Any app", "Pick an installed app or type a command")
+            kinds.pack_start(browser_choice, True, True, 0)
+            kinds.pack_start(app_choice, True, True, 0)
+            area.pack_start(kinds, False, False, 0)
+            area.pack_start(source_stack, False, False, 0)
+
+            # browser form
+            browser_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            browser_combo = Gtk.ComboBoxText()
+            for index, browser in enumerate(browsers):
+                browser_combo.append(str(index), browser["title"])
+            profile_combo = Gtk.ComboBoxText()
+            if browsers:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                row.pack_start(browser_combo, False, False, 0)
+                row.pack_start(profile_combo, True, True, 0)
+                browser_box.pack_start(label("BROWSER  •  START FROM", "form-label"), False, False, 0)
+                browser_box.pack_start(row, False, False, 0)
+                browser_hint = label("", "hint", wrap=True)
+                browser_box.pack_start(browser_hint, False, False, 0)
+            else:
+                browser_box.pack_start(label("No Chrome, Chromium, Brave or Edge found. Use “Any app” instead.", "hint", wrap=True), False, False, 0)
+            source_stack.add_named(browser_box, "browser")
+
+            # app form
+            app_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            search = Gtk.SearchEntry()
+            search.set_placeholder_text("Search installed apps…")
+            app_box.pack_start(search, False, False, 0)
+            app_list = Gtk.ListBox()
+            app_list.get_style_context().add_class("picker")
+            apps = sorted((a for a in Gio.AppInfo.get_all() if a.should_show() and desktop_command(a)),
+                          key=lambda a: a.get_display_name().lower())
+            for app in apps:
+                row = Gtk.ListBoxRow()
+                row.app = app
+                line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                icon = app.get_icon()
+                image = Gtk.Image.new_from_gicon(icon, Gtk.IconSize.LARGE_TOOLBAR) if icon else Gtk.Image()
+                image.set_pixel_size(22)
+                line.pack_start(image, False, False, 0)
+                line.pack_start(label(app.get_display_name(), "kv-value"), True, True, 0)
+                row.add(line)
+                app_list.add(row)
+            app_list.set_filter_func(
+                lambda row: search.get_text().lower() in row.app.get_display_name().lower()
+            )
+            search.connect("search-changed", lambda *_: app_list.invalidate_filter())
+            app_scroll = scrolled(app_list)
+            app_scroll.set_min_content_height(170)
+            app_box.pack_start(app_scroll, False, False, 0)
+            command_entry = Gtk.Entry()
+            command_entry.set_placeholder_text("…or a command, e.g.  firefox -P work --no-remote")
+            app_box.pack_start(command_entry, False, False, 0)
+            app_box.pack_start(label("Close the app first if it is already open: most apps hand a new launch to the "
+                                     "window that is already running, and that window is not routed.", "hint", wrap=True),
+                               False, False, 0)
+            source_stack.add_named(app_box, "app")
+
+        # -- name
+        area.pack_start(label("NAME", "form-label"), False, False, 6)
+        name_entry = Gtk.Entry()
+        name_entry.set_placeholder_text("e.g.  Work Chrome")
+        if editing:
+            name_entry.set_text(route["name"])
+        area.pack_start(name_entry, False, False, 0)
+        name_touched = {"value": editing}
+        name_entry.connect("changed", lambda *_: name_touched.update(value=bool(name_entry.get_text()) and name_entry.has_focus()) or None)
+
+        def suggest_name(text):
+            if not name_touched["value"]:
+                name_entry.set_text(text)
+
+        # -- link
+        area.pack_start(label("THROUGH", "form-label"), False, False, 6)
+        link_box = Gtk.FlowBox()
+        link_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        link_box.set_homogeneous(True)
+        link_box.set_max_children_per_line(2)
+        link_box.set_column_spacing(8)
+        link_box.set_row_spacing(8)
+        link_buttons = []
+        for device in links:
+            info = self.details.get(device["device"], {})
+            address = ", ".join(a.split("/")[0] for a in info.get("ip4", [])) or "not connected"
+            extra = "  •  default" if device["device"] == self.route_default else ""
+            button = self.choice_button(TYPE_ICONS.get(device["type"], "󰈀"), device["device"], f"{address}{extra}")
+            button.iface = device["device"]
+            link_buttons.append(button)
+            link_box.add(button)
+        self.exclusive(link_buttons)
+        area.pack_start(link_box, False, False, 0)
+        preferred = route["iface"] if editing else next(
+            (d["device"] for d in links if d["state"] == "connected" and d["device"] != self.route_default),
+            next((d["device"] for d in links if d["state"] == "connected"), links[0]["device"]),
+        )
+        for button in link_buttons:
+            button.set_active(button.iface == preferred)
+
+        # -- options
+        launcher_check = Gtk.CheckButton(label="Show in the app launcher (Super+D)")
+        launcher_check.set_active(route.get("launcher", True) if editing else True)
+        area.pack_start(launcher_check, False, False, 4)
+        launch_check = Gtk.CheckButton(label="Restart now on the new link" if editing else "Launch now")
+        launch_check.set_active(not editing or route["id"] in self.route_running)
+        area.pack_start(launch_check, False, False, 0)
+
+        # -- wiring for new routes
+        if not editing:
+            def refresh_profiles(*_args):
+                profile_combo.remove_all()
+                browser = browsers[int(browser_combo.get_active_id() or 0)]
+                for profile in browser_profiles(browser["config"]):
+                    who = f" ({profile['email']})" if profile["email"] else ""
+                    profile_combo.append(f"copy:{profile['dir']}", f"Copy of {profile['name']}{who}")
+                profile_combo.append("fresh", "New empty profile (sign in once)")
+                profile_combo.set_active(0)
+
+            def profile_changed(*_args):
+                active = profile_combo.get_active_id() or ""
+                browser = browsers[int(browser_combo.get_active_id() or 0)]
+                if active.startswith("copy:"):
+                    profile = next((p for p in browser_profiles(browser["config"]) if p["dir"] == active[5:]), None)
+                    nice = profile["name"] if profile else active[5:]
+                    suggest_name(f"{browser['title']} · {nice}")
+                    browser_hint.set_text("Copies that profile (bookmarks, logins, extensions) into a new separate "
+                                          "window. Your original profile is not changed. Cache is skipped, so the copy is fast.")
+                else:
+                    suggest_name(f"{browser['title']} · routed")
+                    browser_hint.set_text("Starts a clean profile; sign in once and it stays signed in.")
+
+            def kind_changed(button):
+                form["kind"] = "browser" if button is browser_choice else "app"
+                source_stack.set_visible_child_name(form["kind"])
+                if form["kind"] == "browser" and browsers:
+                    profile_changed()
+
+            def app_picked(_list, row):
+                if row:
+                    command_entry.set_text("")
+                    suggest_name(row.app.get_display_name())
+
+            if browsers:
+                browser_combo.connect("changed", lambda *_: (refresh_profiles(), profile_changed()))
+                profile_combo.connect("changed", profile_changed)
+                browser_combo.set_active(0)
+            app_list.connect("row-selected", app_picked)
+            command_entry.connect("changed", lambda e: e.get_text() and app_list.unselect_all())
+            self.exclusive([browser_choice, app_choice], kind_changed)
+            (browser_choice if form["kind"] == "browser" else app_choice).set_active(True)
+            source_stack.set_visible_child_name(form["kind"])
+
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        ok = dialog.add_button("Save" if editing else "Create route", Gtk.ResponseType.OK)
+        ok.get_style_context().add_class("action")
+        ok.get_style_context().add_class("primary")
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        dialog.show_all()
+
+        while True:
+            if dialog.run() != Gtk.ResponseType.OK:
+                dialog.destroy()
+                return
+            iface = next((b.iface for b in link_buttons if b.get_active()), None)
+            name = name_entry.get_text().strip()
+            if not iface:
+                self.status("Pick a link", "warn")
+                continue
+            if editing:
+                spec = dict(route, name=name or route["name"], iface=iface, launcher=launcher_check.get_active())
+                break
+            spec = {"id": secrets.token_hex(4), "kind": form["kind"], "iface": iface,
+                    "launcher": launcher_check.get_active()}
+            if form["kind"] == "browser":
+                if not browsers:
+                    self.status("No supported browser installed", "warn")
+                    continue
+                browser = browsers[int(browser_combo.get_active_id() or 0)]
+                source = profile_combo.get_active_id() or "fresh"
+                spec.update(binary=browser["binary"], icon=browser["binary"],
+                            data_dir=os.path.join(BROWSER_DATA_ROOT, spec["id"]),
+                            source=source, config=browser["config"])
+                spec["summary"] = f"{browser['title']}  •  " + (
+                    profile_combo.get_active_text() if source != "fresh" else "fresh profile")
+                spec["name"] = name or f"{browser['title']} · routed"
+            else:
+                row = app_list.get_selected_row()
+                typed = command_entry.get_text().strip()
+                if typed:
+                    try:
+                        command = shlex.split(typed)
+                    except ValueError:
+                        self.status("The command has unbalanced quotes", "warn")
+                        continue
+                    icon = os.path.basename(command[0]) if command else None
+                    title = name or os.path.basename(command[0]) if command else name
+                elif row:
+                    command = desktop_command(row.app)
+                    gicon = row.app.get_icon()
+                    icon = gicon.to_string() if gicon else None
+                    title = name or row.app.get_display_name()
+                else:
+                    self.status("Pick an app or type a command", "warn")
+                    continue
+                if not command or not shutil.which(command[0]):
+                    self.status(f"Command not found: {command[0] if command else ''}", "warn")
+                    continue
+                spec.update(command=command, icon=icon, name=title, summary=" ".join(command))
+            break
+
+        launch = launch_check.get_active() and (not editing or spec["iface"] != route["iface"])
+        dialog.destroy()
+        self.save_route(spec, editing, launch)
+
+    def save_route(self, spec, editing, launch):
+        was_running = spec["id"] in self.route_running
+        # Chromium-based browsers keep a SingletonLock link in the data folder while open.
+        chrome_open = (
+            spec.get("kind") == "browser" and not editing and spec.get("source", "fresh").startswith("copy:")
+            and os.path.lexists(os.path.join(spec["config"], "SingletonLock"))
+        )
+        if chrome_open and not self.confirm(
+            "The browser is open",
+            "Copying a profile while the browser uses it can miss the last few minutes of changes. "
+            "Close the browser first for a perfect copy, or copy anyway.",
+            accept="Copy anyway",
+        ):
+            return
+
+        def work():
+            if spec.get("kind") == "browser" and not editing:
+                source = spec.get("source", "fresh")
+                if source.startswith("copy:"):
+                    copy_browser_profile(spec["config"], source[5:], spec["data_dir"])
+                else:
+                    os.makedirs(spec["data_dir"], exist_ok=True)
+            routes = load_routes()
+            routes = [spec if r["id"] == spec["id"] else r for r in routes]
+            if not editing:
+                routes.append(spec)
+            save_routes(routes)
+            if spec.get("launcher"):
+                write_launcher(spec)
+            else:
+                remove_launcher(spec["id"])
+            return routes
+
+        def done(routes, error):
+            if error:
+                self.status(f"Could not save route: {error}", "bad")
+                return
+            self.status(f"Saved {spec['name']} → {spec['iface']}", "good")
+            self.render_routing(force=True)
+            if self.route_helper == "missing":
+                self.status("Route saved. Enable app routing (one password prompt) to launch it.", "warn")
+                return
+            if launch and editing and was_running:
+                self.on_route_restart(spec)
+            elif launch and not was_running:
+                self.on_route_launch(spec)
+
+        message = "Copying browser profile (cache is skipped)…" if spec.get("source", "").startswith("copy:") and not editing else "Saving route…"
+        self.run_async(work, done, message)
+
     # ---- dialogs ---------------------------------------------------------- #
 
     def form_dialog(self, title, copy, fields, accept):
@@ -1616,7 +2898,7 @@ class NetworkCenter(Gtk.Application):
             return None
         return password
 
-    def confirm(self, title, copy):
+    def confirm(self, title, copy, accept="Forget"):
         dialog = Gtk.MessageDialog(
             transient_for=self.window,
             flags=Gtk.DialogFlags.MODAL,
@@ -1626,11 +2908,15 @@ class NetworkCenter(Gtk.Application):
         )
         dialog.format_secondary_text(copy)
         dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dialog.add_button("Forget", Gtk.ResponseType.ACCEPT)
+        dialog.add_button(accept, Gtk.ResponseType.ACCEPT)
         response = dialog.run()
         dialog.destroy()
         return response == Gtk.ResponseType.ACCEPT
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--adopt":
+        sys.exit(adopt_processes(sys.argv[2], int(sys.argv[3])))
+    if len(sys.argv) == 3 and sys.argv[1] == "--launch":
+        sys.exit(cli_launch(sys.argv[2]))
     sys.exit(NetworkCenter().run(sys.argv))

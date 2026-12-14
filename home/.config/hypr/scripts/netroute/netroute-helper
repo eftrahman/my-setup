@@ -1,0 +1,347 @@
+#!/usr/bin/python3 -I
+"""netroute-helper: the root half of Network Center's per-app routing.
+
+Installed to /usr/local/libexec/netroute-helper and run through pkexec (a
+polkit action lets the active desktop user run it without a password) or by
+the NetworkManager dispatcher.
+
+How routing works
+-----------------
+Network Center launches each routed app inside a systemd user slice named
+after the link, e.g. ``netroute-enp3s0.slice``. For every link in use this
+helper installs:
+
+* an nftables rule that marks packets from sockets created inside that
+  slice (``socket cgroupv2``), and masquerades them out of that link so the
+  source address matches the link;
+* a routing table holding the link's own routes plus an ``unreachable``
+  default, so a routed app never leaks out of another link when its link is
+  down;
+* an ip rule sending the mark to that table, after a shared rule that lets
+  marked traffic still use the main table's specific (LAN, docker) routes.
+
+The helper only ever touches its own nftables table, rule priorities
+4100-4199+ and routing tables 4201-4232. Every argument is validated.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+VERSION = "2"
+STATE_DIR = "/run/netroute"
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+NFT_TABLE = "netroute"
+MARK_BASE = 0x4E000000
+MARK_MASK = 0xFF000000
+TABLE_BASE = 4200
+PREF_SUPPRESS = 4100
+PREF_BASE = 4200
+MAX_LINKS = 32
+UNREACHABLE_METRIC = 4000000000
+IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+FAMILIES = ("-4", "-6")
+
+
+def slice_name(iface):
+    """Must stay identical to NetworkCenter.py's route_slice()."""
+    return "netroute-" + re.sub(r"[^A-Za-z0-9_]", "_", iface) + ".slice"
+
+
+def cgroup_path(uid, iface):
+    return (
+        f"user.slice/user-{uid}.slice/user@{uid}.service/"
+        f"netroute.slice/{slice_name(iface)}"
+    )
+
+
+def run(*args, check=False):
+    result = subprocess.run(list(args), capture_output=True, text=True)
+    if check and result.returncode != 0:
+        raise RuntimeError(f"{' '.join(args)}: {(result.stderr or result.stdout).strip()}")
+    return result
+
+
+def die(message, code=2):
+    print(f"netroute-helper: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def caller_uid():
+    raw = os.environ.get("PKEXEC_UID")
+    if raw is None:
+        if os.getuid() == 0 and os.environ.get("SUDO_UID"):
+            raw = os.environ["SUDO_UID"]
+        else:
+            die("run through pkexec so the calling user is known")
+    if not raw.isdigit() or int(raw) == 0:
+        die("refusing to route for root")
+    return int(raw)
+
+
+def valid_ifaces(names):
+    ifaces = []
+    for name in names:
+        if not IFACE_RE.match(name) or name in (".", ".."):
+            die(f"invalid interface name: {name!r}")
+        if name == "lo":
+            die("refusing to route through loopback")
+        if name not in ifaces:
+            ifaces.append(name)
+    if len(ifaces) > MAX_LINKS:
+        die(f"at most {MAX_LINKS} links can be routed")
+    return ifaces
+
+
+# --------------------------------------------------------------------------- #
+# state
+# --------------------------------------------------------------------------- #
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    uid, links = state.get("uid"), state.get("links", [])
+    if not isinstance(uid, int) or uid <= 0 or not isinstance(links, list):
+        return None
+    return {"uid": uid, "links": [l for l in links if isinstance(l, str) and IFACE_RE.match(l)]}
+
+
+def save_state(uid, links):
+    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump({"uid": uid, "links": links}, handle)
+    os.replace(tmp, STATE_FILE)
+
+
+# --------------------------------------------------------------------------- #
+# routing
+# --------------------------------------------------------------------------- #
+
+
+def clear_rules():
+    for family in FAMILIES:
+        listing = run("ip", "-j", family, "rule", "show").stdout
+        try:
+            rules = json.loads(listing or "[]")
+        except ValueError:
+            rules = []
+        for rule in rules:
+            pref = rule.get("priority")
+            if isinstance(pref, int) and PREF_SUPPRESS <= pref <= PREF_BASE + MAX_LINKS:
+                run("ip", family, "rule", "del", "pref", str(pref))
+        for index in range(1, MAX_LINKS + 1):
+            run("ip", family, "route", "flush", "table", str(TABLE_BASE + index))
+
+
+def copy_routes(family, iface, table):
+    listing = run("ip", "-j", family, "route", "show", "table", "main", "dev", iface).stdout
+    try:
+        routes = json.loads(listing or "[]")
+    except ValueError:
+        routes = []
+    copied = 0
+    for route in routes:
+        if route.get("type", "unicast") != "unicast":
+            continue
+        dst = route.get("dst")
+        if not dst:
+            continue
+        args = ["ip", family, "route", "replace", dst]
+        if route.get("gateway"):
+            args += ["via", route["gateway"]]
+        args += ["dev", iface]
+        if route.get("prefsrc"):
+            args += ["src", route["prefsrc"]]
+        if "onlink" in route.get("flags", []):
+            args.append("onlink")
+        args += ["table", str(table)]
+        if run(*args).returncode == 0:
+            copied += 1
+    if family == "-4" and not any(r.get("dst") == "default" for r in routes):
+        # A link reserved for routed apps (ipv4.never-default) has no default
+        # route in main; take its gateway from NetworkManager instead.
+        gateway = nm_gateway(iface)
+        if gateway and run("ip", "-4", "route", "replace", "default", "via", gateway,
+                           "dev", iface, "table", str(table)).returncode == 0:
+            copied += 1
+    # Kill switch: with no route of its own, a routed app gets "unreachable"
+    # instead of silently falling back to another link.
+    run("ip", family, "route", "replace", "unreachable", "default",
+        "metric", str(UNREACHABLE_METRIC), "table", str(table))
+    return copied
+
+
+def nm_gateway(iface):
+    """IPv4 gateway NetworkManager knows for a link, even when it adds no default route."""
+    ipv4 = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+    output = run("nmcli", "-g", "IP4.GATEWAY,DHCP4.OPTION", "device", "show", iface).stdout
+    lines = output.splitlines()
+    if lines and ipv4.match(lines[0].strip()):
+        return lines[0].strip()
+    for option in "\n".join(lines[1:]).split("|"):
+        key, _, value = option.partition("=")
+        if key.strip() == "routers":
+            first = value.strip().split()[0] if value.strip() else ""
+            if ipv4.match(first):
+                return first
+    return None
+
+
+def loosen_rp_filter(iface):
+    path = f"/proc/sys/net/ipv4/conf/{iface}/rp_filter"
+    try:
+        with open(path, encoding="ascii") as handle:
+            if handle.read().strip() != "1":
+                return
+        with open(path, "w", encoding="ascii") as handle:
+            handle.write("2")
+    except OSError:
+        pass
+
+
+def nft_ruleset(uid, links):
+    rules, nat = [], []
+    for index, iface in enumerate(links, 1):
+        cgroup = cgroup_path(uid, iface)
+        mark = f"0x{MARK_BASE + index:08x}"
+        nat.append(f'    meta mark {mark} oifname "{iface}" counter masquerade')
+        # nft resolves the cgroup path when the rule loads, so only slices that
+        # exist right now can be matched; Network Center starts the slice first.
+        if os.path.isdir(os.path.join("/sys/fs/cgroup", cgroup)):
+            level = cgroup.count("/") + 1
+            rules.append(f'    socket cgroupv2 level {level} "{cgroup}" counter meta mark set {mark}')
+    body = [
+        f"table inet {NFT_TABLE} {{",
+        "  chain output {",
+        "    type route hook output priority mangle; policy accept;",
+        *rules,
+        "  }",
+        "  chain postrouting {",
+        "    type nat hook postrouting priority srcnat; policy accept;",
+        *nat,
+        "  }",
+        "}",
+    ]
+    return "\n".join(body) + "\n"
+
+
+def nft_load(text):
+    # Create-then-delete makes the reload atomic and works when the table is absent.
+    script = f"table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n" + text
+    result = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"nft: {(result.stderr or result.stdout).strip()}")
+
+
+def apply(uid, links):
+    clear_rules()
+    report = []
+    if not links:
+        run("nft", "delete", "table", "inet", NFT_TABLE)
+        return report
+    for family in FAMILIES:
+        run("ip", family, "rule", "add", "pref", str(PREF_SUPPRESS),
+            "fwmark", f"0x{MARK_BASE:08x}/0x{MARK_MASK:08x}",
+            "lookup", "main", "suppress_prefixlength", "0")
+    for index, iface in enumerate(links, 1):
+        table = TABLE_BASE + index
+        mark = f"0x{MARK_BASE + index:08x}"
+        present = os.path.isdir(f"/sys/class/net/{iface}")
+        routes = {}
+        for family in FAMILIES:
+            routes[family] = copy_routes(family, iface, table) if present else 0
+            run("ip", family, "rule", "add", "pref", str(PREF_BASE + index),
+                "fwmark", f"{mark}/0xffffffff", "lookup", str(table))
+        if present:
+            loosen_rp_filter(iface)
+        report.append({
+            "link": iface,
+            "present": present,
+            "mark": mark,
+            "table": table,
+            "slice": slice_name(iface),
+            "matched": os.path.isdir(os.path.join("/sys/fs/cgroup", cgroup_path(uid, iface))),
+            "ipv4_routes": routes["-4"],
+            "ipv6_routes": routes["-6"],
+        })
+    nft_load(nft_ruleset(uid, links))
+    return report
+
+
+def counters():
+    listing = run("nft", "-j", "list", "table", "inet", NFT_TABLE).stdout
+    try:
+        items = json.loads(listing or "{}").get("nftables", [])
+    except ValueError:
+        return {}
+    found = {}
+    for item in items:
+        rule = item.get("rule")
+        if not rule:
+            continue
+        mark, packets, nbytes, kind = None, 0, 0, None
+        for expr in rule.get("expr", []):
+            if "counter" in expr:
+                packets, nbytes = expr["counter"].get("packets", 0), expr["counter"].get("bytes", 0)
+            if "mangle" in expr and expr["mangle"].get("key", {}).get("meta", {}).get("key") == "mark":
+                mark, kind = expr["mangle"].get("value"), "out"
+            if "match" in expr and expr["match"].get("left", {}).get("meta", {}).get("key") == "mark":
+                mark, kind = expr["match"].get("right"), "nat"
+        if mark is not None and kind:
+            found.setdefault(f"0x{int(mark):08x}", {})[kind] = {"packets": packets, "bytes": nbytes}
+    return found
+
+
+# --------------------------------------------------------------------------- #
+# commands
+# --------------------------------------------------------------------------- #
+
+
+def main(argv):
+    if not argv:
+        die("usage: netroute-helper version|sync LINK...|refresh|clear|status")
+    command, args = argv[0], argv[1:]
+    if command == "version":
+        print(VERSION)
+        return 0
+    if os.geteuid() != 0:
+        die("must run as root (through pkexec)")
+    if command == "sync":
+        uid, links = caller_uid(), valid_ifaces(args)
+        report = apply(uid, links)
+        save_state(uid, links)
+        print(json.dumps({"ok": True, "links": report}))
+        return 0
+    if command == "refresh":
+        state = load_state()
+        if state:
+            apply(state["uid"], state["links"])
+        return 0
+    if command == "clear":
+        apply(0, [])
+        try:
+            os.remove(STATE_FILE)
+        except OSError:
+            pass
+        print(json.dumps({"ok": True}))
+        return 0
+    if command == "status":
+        state = load_state() or {"uid": None, "links": []}
+        print(json.dumps({"ok": True, "version": VERSION, "state": state, "counters": counters()}))
+        return 0
+    die(f"unknown command: {command}")
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except RuntimeError as error:
+        die(str(error), 1)
