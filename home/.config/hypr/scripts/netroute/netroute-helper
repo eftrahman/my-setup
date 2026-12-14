@@ -30,7 +30,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "2"
+VERSION = "3"
 STATE_DIR = "/run/netroute"
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 NFT_TABLE = "netroute"
@@ -256,7 +256,14 @@ def apply(uid, links):
         present = os.path.isdir(f"/sys/class/net/{iface}")
         routes = {}
         for family in FAMILIES:
-            routes[family] = copy_routes(family, iface, table) if present else 0
+            if present:
+                routes[family] = copy_routes(family, iface, table)
+            else:
+                # Adapter unplugged: keep the kill switch so the app goes
+                # offline instead of falling through to the main table.
+                routes[family] = 0
+                run("ip", family, "route", "replace", "unreachable", "default",
+                    "metric", str(UNREACHABLE_METRIC), "table", str(table))
             run("ip", family, "rule", "add", "pref", str(PREF_BASE + index),
                 "fwmark", f"{mark}/0xffffffff", "lookup", str(table))
         if present:
